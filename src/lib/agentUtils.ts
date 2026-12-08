@@ -33,6 +33,9 @@ export function extractGoogleDriveFileId(input: string): string | null {
  * Throws if the resolved path escapes the workspace root.
  */
 export function sanitizeWorkspacePath(workspaceRoot: string, targetPath: string): string {
+  if (/[\r\n\0<>]/.test(targetPath)) {
+    throw new Error('Ruta inválida en workspace: contiene caracteres no permitidos.');
+  }
   const resolvedRoot = path.resolve(workspaceRoot);
   const cleaned = targetPath.trim().replace(/^\/+/, '');
   const resolvedTarget = path.resolve(resolvedRoot, cleaned || '.');
@@ -294,6 +297,49 @@ export function tryParseToolArgsObject(raw: string | undefined): Record<string, 
 }
 
 /**
+ * Extracts Qwen/XML-style <function=name><parameter=key>value</parameter></function> tool calls.
+ */
+export function extractXmlFunctionCalls(
+  text: string
+): Array<{ name: string; args: Record<string, unknown> }> {
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const fnRegex = /<function=([a-zA-Z0-9_.-]+)>([\s\S]*?)<\/function>/g;
+  let fnMatch: RegExpExecArray | null;
+  while ((fnMatch = fnRegex.exec(text)) !== null) {
+    const name = fnMatch[1].trim();
+    const body = fnMatch[2];
+    const args: Record<string, unknown> = {};
+    const paramRegex = /<parameter=([a-zA-Z0-9_.-]+)>\s*([\s\S]*?)\s*<\/parameter>/g;
+    let pMatch: RegExpExecArray | null;
+    while ((pMatch = paramRegex.exec(body)) !== null) {
+      const key = pMatch[1].trim();
+      const rawVal = pMatch[2].trim();
+      if (rawVal === 'true') args[key] = true;
+      else if (rawVal === 'false') args[key] = false;
+      else if (/^-?\d+$/.test(rawVal)) args[key] = Number(rawVal);
+      else args[key] = rawVal;
+    }
+    if (name) {
+      calls.push({ name, args });
+    }
+  }
+  return calls;
+}
+
+/**
+ * Removes <think> blocks and complete or truncated <tool_call>/<function=...> tags from LLM output.
+ */
+export function stripToolMarkup(text: string): string {
+  return text
+    .replace(/<think>[\s\S]*?<\/think>/g, '')
+    .replace(/<tool_call>[\s\S]*?<\/tool_call>/g, '')
+    .replace(/<function=[\s\S]*?<\/function>/g, '')
+    .replace(/<(?:tool_call|function=|parameter=)[\s\S]*$/g, '')
+    .replace(/<\/?(?:tool_call|function|parameter)[^>]*>/g, '')
+    .trim();
+}
+
+/**
  * Strips codec parameters from a browser MediaRecorder MIME type (e.g. "audio/webm;codecs=opus" -> "audio/webm").
  */
 export function normalizeAudioMimeType(rawMime: string): string {
@@ -423,3 +469,81 @@ export function parseYouTubeInitialDataFromHtml(
 
   return results;
 }
+
+export interface WebSearchResult {
+  title: string;
+  url: string;
+  snippet: string;
+  domain: string;
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractTargetUrlFromDuckDuckGoHref(href: string): string {
+  const clean = decodeHtmlEntities(href);
+  if (clean.includes('uddg=')) {
+    try {
+      const normalized = clean.startsWith('//') ? `https:${clean}` : clean;
+      const parsed = new URL(normalized, 'https://duckduckgo.com');
+      const uddg = parsed.searchParams.get('uddg');
+      if (uddg && /^https?:\/\//i.test(uddg)) {
+        return uddg;
+      }
+    } catch {
+      // fall through
+    }
+  }
+  if (clean.startsWith('//')) return `https:${clean}`;
+  return clean;
+}
+
+/**
+ * Extracts structured web search results from DuckDuckGo HTML search responses.
+ */
+export function parseDuckDuckGoSearchHtml(
+  html: string,
+  maxResults = 8
+): WebSearchResult[] {
+  const results: WebSearchResult[] = [];
+  const seenUrls = new Set<string>();
+  const linkRegex =
+    /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+  let match: RegExpExecArray | null;
+
+  while ((match = linkRegex.exec(html)) !== null && results.length < maxResults) {
+    const targetUrl = extractTargetUrlFromDuckDuckGoHref(match[1]);
+    if (!/^https?:\/\//i.test(targetUrl) || seenUrls.has(targetUrl)) continue;
+    const title = decodeHtmlEntities(match[2]);
+    if (!title) continue;
+
+    // Inspect window after the title link for snippet
+    const afterSlice = html.slice(match.index, match.index + 1600);
+    const snippetMatch = afterSlice.match(
+      /class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/i
+    );
+    const snippet = snippetMatch ? decodeHtmlEntities(snippetMatch[1]) : '';
+    let domain = '';
+    try {
+      domain = new URL(targetUrl).hostname.replace(/^www\./, '');
+    } catch {
+      domain = '';
+    }
+
+    seenUrls.add(targetUrl);
+    results.push({ title, url: targetUrl, snippet, domain });
+  }
+
+  return results;
+}
+

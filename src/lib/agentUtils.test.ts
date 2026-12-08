@@ -18,6 +18,9 @@ import {
   appendTranscriptToPrompt,
   formatBytes,
   parseYouTubeInitialDataFromHtml,
+  extractXmlFunctionCalls,
+  stripToolMarkup,
+  parseDuckDuckGoSearchHtml,
 } from './agentUtils';
 import type { MemoryEntry } from '../types';
 
@@ -50,6 +53,8 @@ test('sanitizeWorkspacePath prevents directory traversal outside workspace root'
   assert.equal(sanitizeWorkspacePath(root, '/sub/file.txt'), path.join(root, 'sub', 'file.txt'));
   assert.throws(() => sanitizeWorkspacePath(root, '../etc/passwd'));
   assert.throws(() => sanitizeWorkspacePath(root, 'a/../../outside'));
+  assert.throws(() => sanitizeWorkspacePath(root, 'video.mp4\n</subdir>'));
+  assert.throws(() => sanitizeWorkspacePath(root, 'dir<tag>'));
 });
 
 test('MCP tool alias roundtrips safely', () => {
@@ -201,3 +206,33 @@ test('parseYouTubeInitialDataFromHtml extracts video results cleanly', () => {
   });
   assert.deepEqual(parseYouTubeInitialDataFromHtml('<html>no data</html>'), []);
 });
+
+test('extractXmlFunctionCalls parses Qwen XML function calls cleanly', () => {
+  const raw = `<tool_call><function=run_bash><parameter=command>echo ok</parameter><parameter=timeoutMs>5000</parameter></function></tool_call>`;
+  assert.deepEqual(extractXmlFunctionCalls(raw), [
+    { name: 'run_bash', args: { command: 'echo ok', timeoutMs: 5000 } },
+  ]);
+});
+
+test('stripToolMarkup removes complete and truncated tool/function markup', () => {
+  assert.equal(stripToolMarkup('<think>pensando</think>Hola<function=write_workspace_file'), 'Hola');
+  assert.equal(stripToolMarkup('<function=write_workspace_file'), '');
+});
+
+test('parseDuckDuckGoSearchHtml extracts clean search results and decodes uddg URLs', () => {
+  const sample = `
+    <div class="result">
+      <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fpypi.org%2Fproject%2Fedge-tts%2F&amp;rut=1">edge-tts · PyPI</a>
+      <a class="result__snippet">Use Microsoft Edge online text-to-speech service from Python.</a>
+    </div>
+  `;
+  const results = parseDuckDuckGoSearchHtml(sample, 5);
+  assert.equal(results.length, 1);
+  assert.deepEqual(results[0], {
+    title: 'edge-tts · PyPI',
+    url: 'https://pypi.org/project/edge-tts/',
+    snippet: 'Use Microsoft Edge online text-to-speech service from Python.',
+    domain: 'pypi.org',
+  });
+});
+

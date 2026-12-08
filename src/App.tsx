@@ -8,10 +8,16 @@ import { TopBar } from './components/TopBar';
 import type {
   BashExecutionResult,
   ChatSession,
+  DreamAction,
+  DreamEngineStatus,
+  HybridMemorySnapshot,
   McpServerStatus,
   McpTransportType,
   MemoryEntry,
   ModelId,
+  TemporalEdgeRelation,
+  TemporalNodeKind,
+  TemporalNodeState,
   ToolExecutionTrace,
   ViewTab,
   WorkspaceFileItem,
@@ -22,6 +28,8 @@ export default function App() {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string>('');
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
+  const [hybridMemory, setHybridMemory] = useState<HybridMemorySnapshot | null>(null);
+  const [dreamStatus, setDreamStatus] = useState<DreamEngineStatus | null>(null);
   const [bashHistory, setBashHistory] = useState<BashExecutionResult[]>([]);
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileItem[]>([]);
   const [workspaceDir, setWorkspaceDir] = useState<string>('');
@@ -34,9 +42,10 @@ export default function App() {
 
   const loadWorkspaceData = useCallback(async () => {
     try {
-      const [sessRes, memRes, bashRes, filesRes, mcpRes] = await Promise.all([
+      const [sessRes, memRes, hybridRes, bashRes, filesRes, mcpRes] = await Promise.all([
         fetch('/api/sessions'),
         fetch('/api/memories'),
+        fetch('/api/memory/hybrid'),
         fetch('/api/bash/history'),
         fetch('/api/workspace/files'),
         fetch('/api/mcp/servers'),
@@ -54,6 +63,11 @@ export default function App() {
       if (memRes.ok) {
         const d = await memRes.json();
         setMemories(d.memories || []);
+      }
+      if (hybridRes.ok) {
+        const d = await hybridRes.json();
+        setHybridMemory(d.graph || null);
+        setDreamStatus(d.dreamStatus || null);
       }
       if (bashRes.ok) {
         const d = await bashRes.json();
@@ -212,6 +226,12 @@ export default function App() {
             if (payload.memories) {
               setMemories(payload.memories);
             }
+            if (payload.hybridMemory) {
+              setHybridMemory(payload.hybridMemory);
+            }
+            if (payload.dreamStatus) {
+              setDreamStatus(payload.dreamStatus);
+            }
             // Refresh files and bash history silently after agent tools finish
             fetch('/api/workspace/files')
               .then((r) => r.json())
@@ -308,6 +328,7 @@ export default function App() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'No se pudo guardar en memoria');
     setMemories(data.memories || []);
+    if (data.hybridMemory) setHybridMemory(data.hybridMemory);
   };
 
   const handleDeleteMemory = async (id: string) => {
@@ -317,6 +338,70 @@ export default function App() {
     if (res.ok) {
       const data = await res.json();
       setMemories(data.memories || []);
+    }
+  };
+
+  const handleSaveGraphNode = async (payload: {
+    key: string;
+    label?: string;
+    kind: TemporalNodeKind;
+    summary: string;
+    state: TemporalNodeState;
+    tags?: string[];
+    expectedVersion?: number;
+  }) => {
+    const res = await fetch('/api/memory/graph/node', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo actualizar el nodo temporal');
+    if (data.graph) setHybridMemory(data.graph);
+    if (data.dreamStatus) setDreamStatus(data.dreamStatus);
+  };
+
+  const handleCreateGraphEdge = async (payload: {
+    fromKeyOrId: string;
+    toKeyOrId: string;
+    relation: TemporalEdgeRelation;
+    note?: string;
+  }) => {
+    const res = await fetch('/api/memory/graph/edge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo enlazar nodos');
+    if (data.graph) setHybridMemory(data.graph);
+  };
+
+  const handleTriggerDream = async () => {
+    const res = await fetch('/api/memory/dream', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Error ejecutando ciclo Dreaming');
+    if (data.graph) setHybridMemory(data.graph);
+    if (data.dreamStatus) setDreamStatus(data.dreamStatus);
+  };
+
+  const handleUpdateDreamAction = async (
+    action: DreamAction,
+    status: DreamAction['status']
+  ) => {
+    const res = await fetch(`/api/memory/dream/actions/${encodeURIComponent(action.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.graph) setHybridMemory(data.graph);
+      if (data.dreamStatus) setDreamStatus(data.dreamStatus);
+    }
+    if (status === 'executed') {
+      setActiveTab('chat');
+      await handleSendPrompt(action.suggestedPrompt);
     }
   };
 
@@ -441,8 +526,14 @@ export default function App() {
           ) : activeTab === 'memory' ? (
             <MemoryView
               memories={memories}
+              hybridMemory={hybridMemory}
+              dreamStatus={dreamStatus}
               onSaveMemory={handleSaveMemory}
               onDeleteMemory={handleDeleteMemory}
+              onSaveGraphNode={handleSaveGraphNode}
+              onCreateGraphEdge={handleCreateGraphEdge}
+              onTriggerDream={handleTriggerDream}
+              onUpdateDreamAction={handleUpdateDreamAction}
             />
           ) : (
             <McpServersView

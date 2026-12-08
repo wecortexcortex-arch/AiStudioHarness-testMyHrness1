@@ -276,7 +276,7 @@ export async function ensureLocalLlmRunning(
         '--port',
         String(LOCAL_PORT),
         '-c',
-        '8192',
+        '4096',
         '-t',
         '4',
         '--jinja',

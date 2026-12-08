@@ -31,6 +31,20 @@ import {
   removeMcpServer,
 } from './server/mcpManager';
 import {
+  getDreamEngineStatus,
+  startDreamEngine,
+  stopDreamEngine,
+  triggerDreamCycle,
+} from './server/dreamEngine';
+import {
+  mutateTemporalEdge,
+  mutateTemporalNode,
+  readHybridGraph,
+  recordSystemActivity,
+  syncLegacyMemoryToGraph,
+  updateDreamActionStatus,
+} from './server/memoryGraph';
+import {
   WORKSPACE_DIR,
   createDefaultSession,
   deleteMemory,
@@ -42,7 +56,15 @@ import {
   saveSession,
   upsertMemory,
 } from './server/storage';
-import type { ChatMessage, LocalModelId, McpServerConfig } from './src/types';
+import { generateVoiceoverFile, type GeminiTtsVoice } from './server/ttsGenerator';
+import type {
+  ChatMessage,
+  LocalModelId,
+  McpServerConfig,
+  TemporalEdgeRelation,
+  TemporalNodeKind,
+  TemporalNodeState,
+} from './src/types';
 
 const PORT = 3000;
 
@@ -65,6 +87,9 @@ async function startServer() {
     });
   }
 
+  // Start background Dreaming / Subconscious consolidation engine
+  startDreamEngine();
+
   // --- Health ---
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, workspaceDir: WORKSPACE_DIR });
@@ -85,6 +110,33 @@ async function startServer() {
     try {
       const result = await transcribeAudioWithGemini({ mimeType, dataBase64 });
       res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // --- Voiceover TTS (Gemini 3.8 Flash Lite TTS) ---
+  app.post('/api/tts/generate', async (req, res) => {
+    const text = typeof req.body?.text === 'string' ? req.body.text : '';
+    const outputPath =
+      typeof req.body?.outputPath === 'string' ? req.body.outputPath : 'voz_en_off.mp3';
+    const voiceName =
+      typeof req.body?.voiceName === 'string'
+        ? (req.body.voiceName as GeminiTtsVoice)
+        : 'Charon';
+    const style = typeof req.body?.style === 'string' ? req.body.style : undefined;
+    const cleanSilences = req.body?.cleanSilences !== false;
+    try {
+      const result = await generateVoiceoverFile({
+        text,
+        outputRelPath: outputPath,
+        voiceName,
+        style,
+        cleanSilences,
+      });
+      recordSystemActivity(true);
+      res.status(201).json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       res.status(502).json({ error: msg });
@@ -235,6 +287,8 @@ async function startServer() {
       sendSse('done', {
         session: savedSession,
         memories: listMemories(),
+        hybridMemory: readHybridGraph(),
+        dreamStatus: getDreamEngineStatus(),
       });
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
@@ -264,7 +318,7 @@ async function startServer() {
     res.json({ memories: listMemories() });
   });
 
-  app.post('/api/memories', (req, res) => {
+  app.post('/api/memories', async (req, res) => {
     const key = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
     const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
     if (!key || !content) {
@@ -287,7 +341,14 @@ async function startServer() {
       tags,
       source: 'usuario',
     });
-    res.status(201).json({ entry, memories: listMemories() });
+    await syncLegacyMemoryToGraph({
+      key: entry.key,
+      category: entry.category,
+      content: entry.content,
+      tags: entry.tags,
+      source: 'usuario',
+    }).catch(() => {});
+    res.status(201).json({ entry, memories: listMemories(), hybridMemory: readHybridGraph() });
   });
 
   app.delete('/api/memories/:id', (req, res) => {
@@ -297,6 +358,88 @@ async function startServer() {
       return;
     }
     res.json({ ok: true, memories: listMemories() });
+  });
+
+  // --- Hybrid Temporal Graph & Dreaming Engine Endpoints ---
+  app.get('/api/memory/hybrid', (_req, res) => {
+    res.json({
+      graph: readHybridGraph(),
+      dreamStatus: getDreamEngineStatus(),
+    });
+  });
+
+  app.post('/api/memory/graph/node', async (req, res) => {
+    const key = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
+    const summary = typeof req.body?.summary === 'string' ? req.body.summary.trim() : '';
+    if (!key || !summary) {
+      res.status(400).json({ error: 'La clave y el resumen del nodo son obligatorios.' });
+      return;
+    }
+    try {
+      const node = await mutateTemporalNode({
+        key,
+        label: typeof req.body?.label === 'string' ? req.body.label : undefined,
+        kind: (req.body?.kind as TemporalNodeKind) || 'fact',
+        summary,
+        state: (req.body?.state as TemporalNodeState) || 'active',
+        ownerAgent: typeof req.body?.ownerAgent === 'string' ? req.body.ownerAgent : 'usuario',
+        tags: Array.isArray(req.body?.tags) ? req.body.tags.map(String) : undefined,
+        expectedVersion:
+          typeof req.body?.expectedVersion === 'number' ? req.body.expectedVersion : undefined,
+      });
+      res.status(201).json({
+        node,
+        graph: readHybridGraph(),
+        dreamStatus: getDreamEngineStatus(),
+      });
+    } catch (err) {
+      res.status(409).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/memory/graph/edge', async (req, res) => {
+    const fromKeyOrId = typeof req.body?.fromKeyOrId === 'string' ? req.body.fromKeyOrId : '';
+    const toKeyOrId = typeof req.body?.toKeyOrId === 'string' ? req.body.toKeyOrId : '';
+    const relation = (req.body?.relation as TemporalEdgeRelation) || 'related_to';
+    if (!fromKeyOrId || !toKeyOrId) {
+      res.status(400).json({ error: 'Se requieren fromKeyOrId y toKeyOrId.' });
+      return;
+    }
+    try {
+      const edge = await mutateTemporalEdge({
+        fromKeyOrId,
+        toKeyOrId,
+        relation,
+        note: typeof req.body?.note === 'string' ? req.body.note : undefined,
+        actor: 'usuario',
+      });
+      res.status(201).json({ edge, graph: readHybridGraph() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/memory/dream', async (_req, res) => {
+    try {
+      const result = await triggerDreamCycle('manual');
+      res.json({
+        log: result.log,
+        graph: result.snapshot,
+        dreamStatus: getDreamEngineStatus(),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.patch('/api/memory/dream/actions/:id', async (req, res) => {
+    const status = req.body?.status;
+    if (status !== 'proposed' && status !== 'executed' && status !== 'dismissed') {
+      res.status(400).json({ error: 'Estado de acción inválido.' });
+      return;
+    }
+    const graph = await updateDreamActionStatus(req.params.id, status);
+    res.json({ graph, dreamStatus: getDreamEngineStatus() });
   });
 
   // --- Bash & Workspace Files ---
@@ -316,6 +459,7 @@ async function startServer() {
         typeof req.body?.timeoutMs === 'number' ? req.body.timeoutMs : 45000,
         typeof req.body?.subdir === 'string' ? req.body.subdir : ''
       );
+      recordSystemActivity(true);
       res.json({ result, files: listWorkspaceFiles() });
     } catch (err) {
       res.status(400).json({
@@ -523,6 +667,7 @@ async function startServer() {
   httpServer.headersTimeout = 0;
 
   const handleShutdown = () => {
+    stopDreamEngine();
     stopLocalLlm();
     process.exit(0);
   };
@@ -532,6 +677,7 @@ async function startServer() {
 
 startServer().catch((err) => {
   console.error('Error fatal al iniciar el servidor:', err);
+  stopDreamEngine();
   stopLocalLlm();
   process.exit(1);
 });

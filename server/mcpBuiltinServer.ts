@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import {
   extractGoogleDriveFileId,
+  parseDuckDuckGoSearchHtml,
   parseYouTubeInitialDataFromHtml,
   sanitizeWorkspacePath,
 } from '../src/lib/agentUtils';
@@ -401,6 +402,95 @@ server.registerTool(
           {
             type: 'text',
             text: `Error buscando en YouTube: ${err instanceof Error ? err.message : String(err)}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+server.registerTool(
+  'web_search',
+  {
+    description:
+      'Busca en la web en tiempo real (documentación, skills, paquetes Python/npm, herramientas CLI, investigación científica) y devuelve resultados limpios con título, URL y fragmento.',
+    inputSchema: {
+      query: z.string().describe('Consulta o palabras clave a buscar en la web'),
+      maxResults: z
+        .number()
+        .int()
+        .min(1)
+        .max(12)
+        .optional()
+        .describe('Cantidad máxima de resultados (por defecto 8)'),
+    },
+  },
+  async ({ query, maxResults }) => {
+    const cleanQuery = query.trim();
+    if (!cleanQuery) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'El parámetro query no puede estar vacío.' }],
+      };
+    }
+    const limit = Math.min(Math.max(maxResults ?? 8, 1), 12);
+    try {
+      const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(cleanQuery)}`;
+      const res = await fetch(searchUrl, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
+        },
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!res.ok) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `El buscador web devolvió HTTP ${res.status} (${res.statusText}).`,
+            },
+          ],
+        };
+      }
+      const html = await res.text();
+      const results = parseDuckDuckGoSearchHtml(html, limit);
+      if (results.length === 0) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `No se obtuvieron resultados web estructurados para "${cleanQuery}". Prueba con términos en inglés o usa http_fetch directamente.`,
+            },
+          ],
+        };
+      }
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                query: cleanQuery,
+                count: results.length,
+                results,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: `Error ejecutando web_search: ${err instanceof Error ? err.message : String(err)}`,
           },
         ],
       };

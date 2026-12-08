@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import {
   buildToolCallSignature,
+  extractXmlFunctionCalls,
   geminiSchemaToStandardJsonSchema,
+  stripToolMarkup,
   tryParseToolArgsObject,
 } from '../src/lib/agentUtils';
 import type { ChatMessage, LocalModelId, ToolExecutionTrace } from '../src/types';
@@ -11,11 +13,13 @@ import {
   executeToolCall,
   type AgentEvent,
 } from './geminiAgent';
+import { buildAgentHandoffBrief } from '../src/lib/hybridMemory';
 import {
   LOCAL_MODEL_CATALOG,
   ensureLocalLlmRunning,
   getLocalLlmEndpoint,
 } from './localLlm';
+import { enterAgentRun, leaveAgentRun, readHybridGraph } from './memoryGraph';
 import { listMemories } from './storage';
 
 interface OpenAiToolCall {
@@ -75,7 +79,12 @@ function extractInlineToolCalls(text: string): {
       calls.push({ name: String(parsed.name), args });
     }
   }
-  const cleanedText = text.replace(regex, '').trim();
+  let cleanedText = text.replace(regex, '');
+  if (calls.length === 0 && cleanedText.includes('<function=')) {
+    const xmlCalls = extractXmlFunctionCalls(cleanedText);
+    calls.push(...xmlCalls);
+  }
+  cleanedText = stripToolMarkup(cleanedText);
   return { cleanedText, calls };
 }
 
@@ -191,6 +200,8 @@ export async function runLocalAgentTurn(params: {
   enabledTools: { bash: boolean; memory: boolean; mcp: boolean };
   onEvent: (event: AgentEvent) => void;
 }): Promise<{ text: string; traces: ToolExecutionTrace[] }> {
+  enterAgentRun();
+  try {
   const modelSpec = LOCAL_MODEL_CATALOG[params.model];
   params.onEvent({
     type: 'status',
@@ -217,33 +228,32 @@ export async function runLocalAgentTurn(params: {
   });
 
   const currentMemories = listMemories();
-  const memorySummary =
-    currentMemories.length > 0
-      ? currentMemories
-          .slice(0, 6)
-          .map((m) => `- ${m.key} (${m.category}): ${m.content.slice(0, 90)}`)
-          .join('\n')
-      : '(sin entradas en memoria)';
+  const handoffBrief = buildAgentHandoffBrief(readHybridGraph(), currentMemories, 5);
 
   const systemContent = [
     params.systemInstruction.trim(),
-    `Memoria persistente (${currentMemories.length} entradas):\n${memorySummary}`,
+    `Memoria Híbrida (Grafo Temporal + Dreaming):\n${handoffBrief}`,
     openAiTools.length > 0
-      ? "Entorno Bash real: SOLO Python 3 biblioteca estándar (sin numpy, PIL, cv2 ni OpenGL/X11) y ffmpeg (con libx264/libvpx).\nReglas:\n- Saludos o charla general: responde directo SIN herramientas.\n- Buscar videos en YouTube: llama SIEMPRE a `mcp__drive_sys_mcp__search_youtube` con `{query}`.\n- Si el usuario pide crear/generar un archivo, script o `video.mp4`, EJECUTA `run_bash` de inmediato para crearlo realmente (nunca respondas pidiendo detalles ni repitas instrucciones). Para `video.mp4` puedes usar `ffmpeg -y -f lavfi -i testsrc2=duration=3:size=480x360:rate=24 -c:v libx264 -pix_fmt yuv420p video.mp4` o generar frames PPM P6 en Python con `bytearray` + `ffmpeg`."
+      ? "Entorno Bash real: Python 3, gcc/g++, curl, apt-get, bun/npm y ffmpeg (libx264). MCP dispone de web_search (buscar skills/paquetes en internet) y search_youtube. Además tienes generate_voiceover_tts para voz en off y memory_graph_upsert_node para continuidad.\nReglas:\n- Saludos: responde directo.\n- Buscar en web/YouTube: llama a `mcp__drive_sys_mcp__web_search` o `mcp__drive_sys_mcp__search_youtube`.\n- Si piden crear archivos o video `.mp4`, EJECUTA `run_bash` de inmediato y registra el avance en `memory_graph_upsert_node`."
       : 'No hay herramientas activas; responde únicamente con texto en español.',
   ].join('\n\n');
 
   const messages: OpenAiMessage[] = [{ role: 'system', content: systemContent }];
 
-  for (const msg of params.historyMessages.slice(-8)) {
+  for (const msg of params.historyMessages.slice(-6)) {
     if (!msg.content && msg.error) continue;
     messages.push({
       role: msg.role === 'user' ? 'user' : 'assistant',
-      content: (msg.content || '').slice(0, 1400),
+      content: (msg.content || '').slice(0, 900),
     });
   }
 
-  messages.push({ role: 'user', content: params.userPrompt });
+  const boundedPrompt =
+    params.userPrompt.length > 4000
+      ? `${params.userPrompt.slice(0, 2600)}\n\n...[especificación intermedia resumida para contexto local]...\n\n${params.userPrompt.slice(-1200)}`
+      : params.userPrompt;
+
+  messages.push({ role: 'user', content: boundedPrompt });
 
   const traces: ToolExecutionTrace[] = [];
   const seenReadSignatures = new Set<string>();
@@ -254,6 +264,7 @@ export async function runLocalAgentTurn(params: {
     'mcp__drive_sys_mcp__system_diagnostics',
     'memory_list',
     'memory_search',
+    'memory_graph_query',
   ]);
   const maxSteps = 8;
   let finalText = '';
@@ -310,7 +321,7 @@ export async function runLocalAgentTurn(params: {
           rawArgsStr,
         };
       });
-    } else if (rawContent.includes('<tool_call>')) {
+    } else if (rawContent.includes('<tool_call>') || rawContent.includes('<function=')) {
       const extracted = extractInlineToolCalls(rawContent);
       toolInvocations = extracted.calls.map((c, idx) => ({
         id: `call_inline_${step}_${idx}`,
@@ -420,10 +431,7 @@ export async function runLocalAgentTurn(params: {
       continue;
     }
 
-    finalText = rawContent
-      .replace(/<think>[\s\S]*?<\/think>/g, '')
-      .replace(/<\/?tool_call>/g, '')
-      .trim();
+    finalText = stripToolMarkup(rawContent);
     break;
   }
 
@@ -447,7 +455,7 @@ export async function runLocalAgentTurn(params: {
         },
         {
           role: 'user',
-          content: `Solicitud: ${params.userPrompt}\n\nResultados reales de herramientas:\n${traceLines}\n\nRedacta la respuesta final clara en español.`,
+          content: `Solicitud: ${boundedPrompt.slice(0, 800)}\n\nResultados reales de herramientas:\n${traceLines}\n\nRedacta la respuesta final clara en español.`,
         },
       ];
       const summaryResp = await callLlamaCompletion({
@@ -459,10 +467,7 @@ export async function runLocalAgentTurn(params: {
       });
       const summaryRaw = summaryResp.choices?.[0]?.message?.content;
       if (typeof summaryRaw === 'string') {
-        finalText = summaryRaw
-          .replace(/<think>[\s\S]*?<\/think>/g, '')
-          .replace(/<\/?tool_call>/g, '')
-          .trim();
+        finalText = stripToolMarkup(summaryRaw);
       }
     } catch {
       // keep safe deterministic summary below if fallback summary fails
@@ -482,4 +487,7 @@ export async function runLocalAgentTurn(params: {
   });
 
   return { text: finalText, traces };
+  } finally {
+    leaveAgentRun();
+  }
 }

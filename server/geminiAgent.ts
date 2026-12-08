@@ -20,14 +20,33 @@ import {
   parseMcpToolAlias,
   sanitizeWorkspacePath,
 } from '../src/lib/agentUtils';
-import type { ChatMessage, ModelId, ToolExecutionTrace } from '../src/types';
+import {
+  buildAgentHandoffBrief,
+} from '../src/lib/hybridMemory';
+import type {
+  ChatMessage,
+  ModelId,
+  TemporalEdgeRelation,
+  TemporalNodeKind,
+  TemporalNodeState,
+  ToolExecutionTrace,
+} from '../src/types';
 import {
   listWorkspaceFiles,
   readWorkspaceFile,
   runBashCommand,
   writeWorkspaceFile,
 } from './bashRunner';
+import { triggerDreamCycle } from './dreamEngine';
 import { callMcpTool, listAllConnectedMcpTools } from './mcpManager';
+import {
+  enterAgentRun,
+  leaveAgentRun,
+  mutateTemporalEdge,
+  mutateTemporalNode,
+  readHybridGraph,
+  syncLegacyMemoryToGraph,
+} from './memoryGraph';
 import {
   WORKSPACE_DIR,
   deleteMemory,
@@ -35,6 +54,7 @@ import {
   listMemories,
   upsertMemory,
 } from './storage';
+import { generateVoiceoverFile, type GeminiTtsVoice } from './ttsGenerator';
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -170,6 +190,38 @@ export function buildToolDeclarations(enabledTools: {
           },
           required: ['path'],
         },
+      },
+      {
+        name: 'generate_voiceover_tts',
+        description:
+          'Genera locución / voz en off real en español (u otro idioma) usando Gemini TTS y la guarda como .wav o .mp3 en ./workspace lista para mezclar en ffmpeg.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            text: {
+              type: Type.STRING,
+              description: 'Texto o guion completo a narrar en voz en off.',
+            },
+            outputPath: {
+              type: Type.STRING,
+              description: 'Ruta relativa de salida en ./workspace (ej: audio/voz_en_off.mp3 o voz.wav).',
+            },
+            voiceName: {
+              type: Type.STRING,
+              enum: ['Charon', 'Puck', 'Kore', 'Fenrir', 'Zephyr'],
+              description: 'Voz predefinida (Charon ideal documental, Kore clara, Puck dinámica).',
+            },
+            style: {
+              type: Type.STRING,
+              description: 'Estilo vocal opcional (ej: "Narrador documental científico en español neutro, ritmo pausado").',
+            },
+            cleanSilences: {
+              type: Type.BOOLEAN,
+              description: 'Si true, recorta silencios largos y normaliza volumen LUFS con ffmpeg.',
+            },
+          },
+          required: ['text', 'outputPath'],
+        },
       }
     );
   }
@@ -259,6 +311,63 @@ export function buildToolDeclarations(enabledTools: {
           },
           required: ['key'],
         },
+      },
+      {
+        name: 'memory_graph_upsert_node',
+        description:
+          'Registra o actualiza un nodo en el Grafo Temporal Híbrido con versionado, estado y control de concurrencia (expectedVersion) para que otro agente retome la tarea.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            key: { type: Type.STRING, description: 'Clave única del nodo (ej: tarea_locucion_ebola).' },
+            label: { type: Type.STRING, description: 'Título legible corto.' },
+            kind: {
+              type: Type.STRING,
+              enum: ['task', 'fact', 'artifact', 'capability', 'decision', 'insight'],
+              description: 'Tipo de nodo temporal.',
+            },
+            summary: { type: Type.STRING, description: 'Estado actual y detalles de continuación.' },
+            state: {
+              type: Type.STRING,
+              enum: ['active', 'pending', 'blocked', 'completed', 'archived'],
+              description: 'Estado temporal actual del nodo.',
+            },
+            expectedVersion: {
+              type: Type.INTEGER,
+              description: 'Opcional: versión esperada para evitar sobrescrituras concurrentes.',
+            },
+            relationToKey: {
+              type: Type.STRING,
+              description: 'Opcional: clave de otro nodo con el que conectar este nodo.',
+            },
+            relationType: {
+              type: Type.STRING,
+              enum: ['depends_on', 'produces', 'supersedes', 'blocks', 'next_step', 'related_to', 'resolved_by'],
+              description: 'Tipo de enlace causal si se indica relationToKey.',
+            },
+          },
+          required: ['key', 'summary'],
+        },
+      },
+      {
+        name: 'memory_graph_query',
+        description:
+          'Consulta el Grafo Temporal Híbrido completo: nodos activos, relaciones causales, historial temporal y acciones propuestas por Dreaming.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            filterKey: { type: Type.STRING, description: 'Filtro opcional por clave o texto.' },
+          },
+        },
+      },
+      {
+        name: 'dream_consolidate',
+        description:
+          'Ejecuta bajo demanda un ciclo de Consolidación Subconsciente ("Dreaming") para vincular nodos, sincronizar ./workspace y proponer acciones pendientes.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {},
+        },
       }
     );
   }
@@ -285,7 +394,7 @@ export function buildToolDeclarations(enabledTools: {
 
 export function classifyToolCategory(name: string): ToolExecutionTrace['category'] {
   if (name === 'run_bash') return 'bash';
-  if (name.startsWith('memory_')) return 'memory';
+  if (name.startsWith('memory_') || name === 'dream_consolidate') return 'memory';
   if (name.startsWith('mcp__')) return 'mcp';
   return 'workspace';
 }
@@ -491,6 +600,30 @@ export async function executeToolCall(
       };
     }
 
+    if (name === 'generate_voiceover_tts') {
+      const text = String(args.text || '');
+      const outputPath = String(args.outputPath || 'voz_en_off.mp3');
+      const voiceName =
+        typeof args.voiceName === 'string'
+          ? (args.voiceName as GeminiTtsVoice)
+          : 'Charon';
+      const style = typeof args.style === 'string' ? args.style : undefined;
+      const cleanSilences = args.cleanSilences !== false;
+      const generated = await generateVoiceoverFile({
+        text,
+        outputRelPath: outputPath,
+        voiceName,
+        style,
+        cleanSilences,
+      });
+      return {
+        ok: true,
+        summary: `Voz en off generada: ${generated.path} (${generated.durationSeconds ?? '?'}s)`,
+        output: JSON.stringify(generated, null, 2),
+        payload: generated,
+      };
+    }
+
     if (name === 'memory_write') {
       const key = String(args.key || '');
       const content = String(args.content || '');
@@ -501,6 +634,13 @@ export async function executeToolCall(
         content,
         category,
         tags,
+        source: 'agente',
+      });
+      await syncLegacyMemoryToGraph({
+        key: saved.key,
+        category: saved.category,
+        content: saved.content,
+        tags: saved.tags,
         source: 'agente',
       });
       return {
@@ -530,6 +670,72 @@ export async function executeToolCall(
         summary: deleted ? `Memoria eliminada: ${key}` : `No existía: ${key}`,
         output: deleted ? `Entrada "${key}" eliminada.` : `No se encontró "${key}".`,
         payload: { deleted, key },
+      };
+    }
+
+    if (name === 'memory_graph_upsert_node') {
+      const node = await mutateTemporalNode({
+        key: String(args.key || ''),
+        label: typeof args.label === 'string' ? args.label : undefined,
+        kind: (args.kind as TemporalNodeKind) || undefined,
+        summary: String(args.summary || ''),
+        state: (args.state as TemporalNodeState) || undefined,
+        ownerAgent: 'agente',
+        expectedVersion:
+          typeof args.expectedVersion === 'number' ? args.expectedVersion : undefined,
+      });
+      let linkedEdge: unknown = null;
+      if (typeof args.relationToKey === 'string' && args.relationToKey.trim()) {
+        linkedEdge = await mutateTemporalEdge({
+          fromKeyOrId: node.key,
+          toKeyOrId: args.relationToKey.trim(),
+          relation: (args.relationType as TemporalEdgeRelation) || 'related_to',
+          actor: 'agente',
+        }).catch(() => null);
+      }
+      return {
+        ok: true,
+        summary: `Nodo ${node.key} -> v${node.version} [${node.state}]`,
+        output: JSON.stringify({ node, linkedEdge }, null, 2),
+        payload: { node, linkedEdge },
+      };
+    }
+
+    if (name === 'memory_graph_query') {
+      const snap = readHybridGraph();
+      const q = typeof args.filterKey === 'string' ? args.filterKey.trim().toLowerCase() : '';
+      const activeNodes = snap.nodes
+        .filter((n) => n.validTo === null)
+        .filter((n) => !q || n.key.toLowerCase().includes(q) || n.summary.toLowerCase().includes(q));
+      const payload = {
+        revision: snap.version,
+        nodes: activeNodes.slice(0, 20),
+        edges: snap.edges.filter((e) => e.validTo === null).slice(0, 25),
+        proposedDreamActions: snap.dreamActions.filter((a) => a.status === 'proposed'),
+        recentEvents: snap.events.slice(0, 8),
+      };
+      return {
+        ok: true,
+        summary: `Grafo Temporal: ${activeNodes.length} nodos activos`,
+        output: JSON.stringify(payload, null, 2),
+        payload,
+      };
+    }
+
+    if (name === 'dream_consolidate') {
+      const { log, snapshot } = await triggerDreamCycle('manual');
+      return {
+        ok: true,
+        summary: log.summary,
+        output: JSON.stringify(
+          {
+            log,
+            proposedActions: snapshot.dreamActions.filter((a) => a.status === 'proposed'),
+          },
+          null,
+          2
+        ),
+        payload: { log },
       };
     }
 
@@ -608,43 +814,40 @@ export async function runGeminiAgentTurn(params: {
   enabledTools: { bash: boolean; memory: boolean; mcp: boolean };
   onEvent: (event: AgentEvent) => void;
 }): Promise<{ text: string; traces: ToolExecutionTrace[] }> {
-  const ai = getGeminiClient();
-  const { declarations, mcpMap } = buildToolDeclarations(params.enabledTools);
+  enterAgentRun();
+  try {
+    const ai = getGeminiClient();
+    const { declarations, mcpMap } = buildToolDeclarations(params.enabledTools);
 
-  // Inject current memory directory summary into system instruction
-  const currentMemories = listMemories();
-  const memorySummary =
-    currentMemories.length > 0
-      ? currentMemories
-          .slice(0, 20)
-          .map((m) => `- [${m.category}] ${m.key}: ${m.content.slice(0, 140)}`)
-          .join('\n')
-      : '(sin entradas en memoria todavía)';
+    // Inject Hybrid Temporal Graph + Dreaming Handoff brief into system instruction
+    const currentMemories = listMemories();
+    const hybridGraph = readHybridGraph();
+    const handoffBrief = buildAgentHandoffBrief(hybridGraph, currentMemories, 8);
 
-  const fullSystemInstruction = [
-    params.systemInstruction.trim(),
-    `\nResumen actual de Memoria persistente (${currentMemories.length} entradas):\n${memorySummary}`,
-    declarations.length > 0
-      ? `\nHerramientas activas: ${declarations.map((d) => d.name).join(', ')}. Si el usuario comparte enlaces de Google Drive, archivos o comandos, usa las herramientas MCP (como mcp__drive_sys_mcp__fetch_google_drive_file o inspect_zip_archive) o run_bash para inspeccionar el contenido real antes de responder. Si el usuario pide buscar videos en YouTube, usa mcp__drive_sys_mcp__search_youtube.`
-      : '\nNo hay herramientas habilitadas en esta sesión; responde únicamente con el contexto conversacional.',
-  ].join('\n');
+    const fullSystemInstruction = [
+      params.systemInstruction.trim(),
+      `\nEstado de Memoria Híbrida (Grafo Temporal + Subconsciente Dreaming):\n${handoffBrief}`,
+      declarations.length > 0
+        ? `\nHerramientas activas: ${declarations.map((d) => d.name).join(', ')}. Usa mcp__drive_sys_mcp__web_search y http_fetch para buscar skills, librerías o documentación en la web e instalarlas en run_bash. Usa generate_voiceover_tts para locuciones reales. Actualiza siempre el estado de tareas o hallazgos con memory_graph_upsert_node para que cualquier agente futuro pueda continuar.`
+        : '\nNo hay herramientas habilitadas en esta sesión; responde únicamente con el contexto conversacional.',
+    ].join('\n');
 
-  const contents: Content[] = [];
-  // Keep up to last 16 messages for context window efficiency
-  for (const msg of params.historyMessages.slice(-16)) {
+    const contents: Content[] = [];
+    // Keep up to last 16 messages for context window efficiency
+    for (const msg of params.historyMessages.slice(-16)) {
+      contents.push({
+        role: msg.role === 'user' ? 'user' : 'model',
+        parts: [{ text: msg.content || '(sin texto)' }],
+      });
+    }
     contents.push({
-      role: msg.role === 'user' ? 'user' : 'model',
-      parts: [{ text: msg.content || '(sin texto)' }],
+      role: 'user',
+      parts: [{ text: params.userPrompt }],
     });
-  }
-  contents.push({
-    role: 'user',
-    parts: [{ text: params.userPrompt }],
-  });
 
-  const traces: ToolExecutionTrace[] = [];
-  const maxSteps = 12;
-  let finalText = '';
+    const traces: ToolExecutionTrace[] = [];
+    const maxSteps = 12;
+    let finalText = '';
 
   for (let step = 0; step < maxSteps; step++) {
     params.onEvent({
@@ -760,6 +963,9 @@ export async function runGeminiAgentTurn(params: {
   });
 
   return { text: finalText, traces };
+  } finally {
+    leaveAgentRun();
+  }
 }
 
 export async function transcribeAudioWithGemini(params: {
