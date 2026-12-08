@@ -1,0 +1,461 @@
+import { useCallback, useEffect, useState } from 'react';
+import { BashTerminalView } from './components/BashTerminalView';
+import { ChatWorkspace } from './components/ChatWorkspace';
+import { McpServersView } from './components/McpServersView';
+import { MemoryView } from './components/MemoryView';
+import { Sidebar } from './components/Sidebar';
+import { TopBar } from './components/TopBar';
+import type {
+  BashExecutionResult,
+  ChatSession,
+  McpServerStatus,
+  McpTransportType,
+  MemoryEntry,
+  ModelId,
+  ToolExecutionTrace,
+  ViewTab,
+  WorkspaceFileItem,
+} from './types';
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<ViewTab>('chat');
+  const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string>('');
+  const [memories, setMemories] = useState<MemoryEntry[]>([]);
+  const [bashHistory, setBashHistory] = useState<BashExecutionResult[]>([]);
+  const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileItem[]>([]);
+  const [workspaceDir, setWorkspaceDir] = useState<string>('');
+  const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([]);
+  const [loadingInitial, setLoadingInitial] = useState(true);
+
+  const [isRunningPrompt, setIsRunningPrompt] = useState(false);
+  const [liveStatus, setLiveStatus] = useState('');
+  const [liveTraces, setLiveTraces] = useState<ToolExecutionTrace[]>([]);
+
+  const loadWorkspaceData = useCallback(async () => {
+    try {
+      const [sessRes, memRes, bashRes, filesRes, mcpRes] = await Promise.all([
+        fetch('/api/sessions'),
+        fetch('/api/memories'),
+        fetch('/api/bash/history'),
+        fetch('/api/workspace/files'),
+        fetch('/api/mcp/servers'),
+      ]);
+
+      if (sessRes.ok) {
+        const d = await sessRes.json();
+        setSessions(d.sessions || []);
+        if (d.sessions?.length > 0) {
+          setActiveSessionId((prev) =>
+            prev && d.sessions.some((s: ChatSession) => s.id === prev) ? prev : d.sessions[0].id
+          );
+        }
+      }
+      if (memRes.ok) {
+        const d = await memRes.json();
+        setMemories(d.memories || []);
+      }
+      if (bashRes.ok) {
+        const d = await bashRes.json();
+        setBashHistory(d.history || []);
+        setWorkspaceDir(d.workspaceDir || '');
+      }
+      if (filesRes.ok) {
+        const d = await filesRes.json();
+        setWorkspaceFiles(d.files || []);
+      }
+      if (mcpRes.ok) {
+        const d = await mcpRes.json();
+        setMcpServers(d.servers || []);
+      }
+    } finally {
+      setLoadingInitial(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadWorkspaceData();
+  }, [loadWorkspaceData]);
+
+  const activeSession =
+    sessions.find((s) => s.id === activeSessionId) || sessions[0];
+
+  const handleNewSession = async () => {
+    const res = await fetch('/api/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Nueva conversación' }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setSessions(data.sessions);
+      setActiveSessionId(data.session.id);
+      setActiveTab('chat');
+    }
+  };
+
+  const handleDeleteSession = async (id: string) => {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setSessions(data.sessions);
+      if (activeSessionId === id && data.sessions.length > 0) {
+        setActiveSessionId(data.sessions[0].id);
+      }
+    }
+  };
+
+  const updateActiveSessionConfig = async (
+    patch: Partial<Pick<ChatSession, 'model' | 'systemInstruction' | 'enabledTools'>>
+  ) => {
+    if (!activeSession) return;
+    setSessions((prev) =>
+      prev.map((s) => (s.id === activeSession.id ? { ...s, ...patch } : s))
+    );
+    await fetch(`/api/sessions/${encodeURIComponent(activeSession.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+  };
+
+  const handleToggleTool = (tool: 'bash' | 'memory' | 'mcp') => {
+    if (!activeSession) return;
+    const next = {
+      ...activeSession.enabledTools,
+      [tool]: !activeSession.enabledTools[tool],
+    };
+    updateActiveSessionConfig({ enabledTools: next });
+  };
+
+  const handleSendPrompt = async (prompt: string) => {
+    if (!activeSession || isRunningPrompt) return;
+
+    const optimisticUserMsg = {
+      id: `temp-${Date.now()}`,
+      role: 'user' as const,
+      content: prompt,
+      createdAt: new Date().toISOString(),
+    };
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === activeSession.id
+          ? { ...s, messages: [...s.messages, optimisticUserMsg] }
+          : s
+      )
+    );
+
+    setIsRunningPrompt(true);
+    setLiveStatus('Iniciando ejecución...');
+    setLiveTraces([]);
+
+    try {
+      const res = await fetch('/api/agent/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: activeSession.id,
+          prompt,
+          model: activeSession.model,
+          systemInstruction: activeSession.systemInstruction,
+          enabledTools: activeSession.enabledTools,
+        }),
+      });
+
+      if (!res.ok || !res.body) {
+        const errData = await res.json().catch(() => ({ error: 'Error de red' }));
+        throw new Error(errData.error || `HTTP ${res.status}`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() || '';
+
+        for (const frame of frames) {
+          const lines = frame.split('\n');
+          let eventName = 'message';
+          let dataStr = '';
+          for (const line of lines) {
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataStr += line.slice(5).trim();
+            }
+          }
+          if (!dataStr) continue;
+          const payload = JSON.parse(dataStr);
+
+          if (eventName === 'status') {
+            setLiveStatus(payload.message || '');
+          } else if (eventName === 'tool_start') {
+            setLiveTraces((prev) => [...prev, payload.trace]);
+          } else if (eventName === 'tool_result') {
+            setLiveTraces((prev) =>
+              prev.map((t) => (t.id === payload.trace.id ? payload.trace : t))
+            );
+          } else if (eventName === 'done') {
+            if (payload.session) {
+              setSessions((prev) =>
+                prev.map((s) => (s.id === payload.session.id ? payload.session : s))
+              );
+            }
+            if (payload.memories) {
+              setMemories(payload.memories);
+            }
+            // Refresh files and bash history silently after agent tools finish
+            fetch('/api/workspace/files')
+              .then((r) => r.json())
+              .then((d) => d.files && setWorkspaceFiles(d.files))
+              .catch(() => {});
+            fetch('/api/bash/history')
+              .then((r) => r.json())
+              .then((d) => d.history && setBashHistory(d.history))
+              .catch(() => {});
+          } else if (eventName === 'error') {
+            if (payload.session) {
+              setSessions((prev) =>
+                prev.map((s) => (s.id === payload.session.id ? payload.session : s))
+              );
+            }
+          }
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === activeSession.id
+            ? {
+                ...s,
+                messages: [
+                  ...s.messages,
+                  {
+                    id: `err-${Date.now()}`,
+                    role: 'assistant',
+                    content: '',
+                    error: msg,
+                    createdAt: new Date().toISOString(),
+                  },
+                ],
+              }
+            : s
+        )
+      );
+    } finally {
+      setIsRunningPrompt(false);
+      setLiveStatus('');
+      setLiveTraces([]);
+    }
+  };
+
+  // --- Direct Bash & Workspace handlers ---
+  const handleRunBash = async (command: string) => {
+    const res = await fetch('/api/bash/exec', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Error ejecutando comando');
+    setBashHistory((prev) => [data.result, ...prev]);
+    if (data.files) setWorkspaceFiles(data.files);
+  };
+
+  const handleRefreshFiles = async (subdir = '') => {
+    const res = await fetch(
+      `/api/workspace/files?subdir=${encodeURIComponent(subdir)}`
+    );
+    if (res.ok) {
+      const data = await res.json();
+      setWorkspaceFiles(data.files || []);
+    }
+  };
+
+  const handleDeleteFile = async (filePath: string) => {
+    const res = await fetch(
+      `/api/workspace/file?path=${encodeURIComponent(filePath)}`,
+      { method: 'DELETE' }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      setWorkspaceFiles(data.files || []);
+    }
+  };
+
+  // --- Memory handlers ---
+  const handleSaveMemory = async (payload: {
+    id?: string;
+    key: string;
+    category: string;
+    content: string;
+    tags: string[];
+  }) => {
+    const res = await fetch('/api/memories', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo guardar en memoria');
+    setMemories(data.memories || []);
+  };
+
+  const handleDeleteMemory = async (id: string) => {
+    const res = await fetch(`/api/memories/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setMemories(data.memories || []);
+    }
+  };
+
+  // --- MCP handlers ---
+  const handleConnectMcp = async (id: string) => {
+    const res = await fetch(`/api/mcp/servers/${encodeURIComponent(id)}/connect`, {
+      method: 'POST',
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setMcpServers(data.servers || []);
+    }
+  };
+
+  const handleDisconnectMcp = async (id: string) => {
+    const res = await fetch(`/api/mcp/servers/${encodeURIComponent(id)}/disconnect`, {
+      method: 'POST',
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setMcpServers(data.servers || []);
+    }
+  };
+
+  const handleAddMcpServer = async (payload: {
+    name: string;
+    description: string;
+    transport: McpTransportType;
+    command?: string;
+    args?: string;
+    url?: string;
+  }) => {
+    const res = await fetch('/api/mcp/servers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo registrar el servidor MCP');
+    setMcpServers(data.servers || []);
+  };
+
+  const handleRemoveMcpServer = async (id: string) => {
+    const res = await fetch(`/api/mcp/servers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setMcpServers(data.servers || []);
+    }
+  };
+
+  const handleCallMcpTool = async (
+    serverId: string,
+    toolName: string,
+    args: Record<string, unknown>
+  ) => {
+    const res = await fetch('/api/mcp/call', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serverId, toolName, args }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Error invocando herramienta MCP');
+    // Refresh workspace files in case MCP downloaded or extracted something
+    handleRefreshFiles('');
+    return data as { isError: boolean; text: string };
+  };
+
+  return (
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 text-slate-900">
+      <TopBar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        onNewSession={handleNewSession}
+      />
+
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        <div className="hidden md:flex">
+          <Sidebar
+            sessions={sessions}
+            activeSessionId={activeSession?.id || ''}
+            onSelectSession={setActiveSessionId}
+            onDeleteSession={handleDeleteSession}
+            memoryCount={memories.length}
+            workspaceFileCount={workspaceFiles.length}
+            mcpServers={mcpServers}
+            enabledTools={
+              activeSession?.enabledTools || { bash: true, memory: true, mcp: true }
+            }
+            onToggleTool={handleToggleTool}
+            onNavigateTab={setActiveTab}
+          />
+        </div>
+
+        <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+          {loadingInitial || !activeSession ? (
+            <div className="flex-1 flex items-center justify-center text-sm text-slate-500">
+              Cargando espacio de trabajo...
+            </div>
+          ) : activeTab === 'chat' ? (
+            <ChatWorkspace
+              session={activeSession}
+              isRunning={isRunningPrompt}
+              liveStatus={liveStatus}
+              liveTraces={liveTraces}
+              onSendPrompt={handleSendPrompt}
+              onUpdateModel={(model: ModelId) => updateActiveSessionConfig({ model })}
+              onUpdateSystemInstruction={(systemInstruction: string) =>
+                updateActiveSessionConfig({ systemInstruction })
+              }
+            />
+          ) : activeTab === 'bash' ? (
+            <BashTerminalView
+              history={bashHistory}
+              files={workspaceFiles}
+              workspaceDir={workspaceDir}
+              onRunCommand={handleRunBash}
+              onRefreshFiles={handleRefreshFiles}
+              onDeleteFile={handleDeleteFile}
+            />
+          ) : activeTab === 'memory' ? (
+            <MemoryView
+              memories={memories}
+              onSaveMemory={handleSaveMemory}
+              onDeleteMemory={handleDeleteMemory}
+            />
+          ) : (
+            <McpServersView
+              servers={mcpServers}
+              onConnect={handleConnectMcp}
+              onDisconnect={handleDisconnectMcp}
+              onAddServer={handleAddMcpServer}
+              onRemoveServer={handleRemoveMcpServer}
+              onCallTool={handleCallMcpTool}
+            />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
