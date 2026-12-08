@@ -17,6 +17,7 @@ const LOCAL_PORT = 11435;
 const LOCAL_BASE_URL = `http://127.0.0.1:${LOCAL_PORT}`;
 
 export const DEFAULT_LOCAL_MODEL_ID: LocalModelId = 'local-qwen3.5-2b-heretic';
+export const MAX_LOCAL_PARALLEL_SLOTS = 4;
 
 interface LocalModelSpec {
   id: LocalModelId;
@@ -275,8 +276,11 @@ export async function ensureLocalLlmRunning(
         '127.0.0.1',
         '--port',
         String(LOCAL_PORT),
+        '-np',
+        String(MAX_LOCAL_PARALLEL_SLOTS),
         '-c',
-        '4096',
+        '16384',
+        '--cont-batching',
         '-t',
         '4',
         '--jinja',
@@ -346,6 +350,7 @@ export async function getLocalLlmStatus() {
     modelId: currentId,
     modelName: spec.label,
     port: LOCAL_PORT,
+    parallelSlots: MAX_LOCAL_PARALLEL_SLOTS,
     availableModels: Object.values(LOCAL_MODEL_CATALOG).map((m) => ({
       id: m.id,
       label: m.label,

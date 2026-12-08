@@ -56,11 +56,28 @@ import {
   saveSession,
   upsertMemory,
 } from './server/storage';
+import {
+  applyDefaultModelToOrgChart,
+  executeLabSceneWithAgent,
+  executeLabTaskWithParallelTeam,
+  generateNewLabEnterprise,
+  listLabSummaries,
+  postLabChannelMessage,
+  readLabEnterprise,
+  recordLabTacitLearning,
+  runLabCoordinationAudit,
+  selectActiveLab,
+  updateLabRoleModel,
+  updateLabScene,
+} from './server/labEngine';
 import { generateVoiceoverFile, type GeminiTtsVoice } from './server/ttsGenerator';
 import type {
+  ChannelMessage,
   ChatMessage,
   LocalModelId,
   McpServerConfig,
+  ModelId,
+  TacitKnowledgeEntry,
   TemporalEdgeRelation,
   TemporalNodeKind,
   TemporalNodeState,
@@ -440,6 +457,286 @@ async function startServer() {
     }
     const graph = await updateDreamActionStatus(req.params.id, status);
     res.json({ graph, dreamStatus: getDreamEngineStatus() });
+  });
+
+  // --- Laboratorio / Empresa Autónoma Multi-Agente ---
+  app.get('/api/lab', (_req, res) => {
+    res.json({
+      lab: readLabEnterprise(),
+      labs: listLabSummaries(),
+    });
+  });
+
+  app.post('/api/lab/select', (req, res) => {
+    const labId = typeof req.body?.labId === 'string' ? req.body.labId.trim() : '';
+    if (!labId) {
+      res.status(400).json({ error: 'Se requiere labId.' });
+      return;
+    }
+    try {
+      const lab = selectActiveLab(labId);
+      res.json({ lab, labs: listLabSummaries() });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/lab/generate', async (req, res) => {
+    const problemStatement =
+      typeof req.body?.problemStatement === 'string' ? req.body.problemStatement.trim() : '';
+    const evaluatorModel = (
+      typeof req.body?.evaluatorModel === 'string' ? req.body.evaluatorModel : 'gemini-4-hydrogen'
+    ) as ModelId;
+    if (!problemStatement) {
+      res.status(400).json({ error: 'Describe el problema o empresa a construir.' });
+      return;
+    }
+    try {
+      const lab = await generateNewLabEnterprise({ problemStatement, evaluatorModel });
+      res.status(201).json({
+        lab,
+        labs: listLabSummaries(),
+        hybridMemory: readHybridGraph(),
+        dreamStatus: getDreamEngineStatus(),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/lab/default-model', async (req, res) => {
+    const defaultModel =
+      typeof req.body?.defaultModel === 'string' ? (req.body.defaultModel.trim() as ModelId) : '';
+    const parallelMode =
+      req.body?.parallelMode === 'secuencial' ? 'secuencial' : 'paralelo';
+    if (!defaultModel) {
+      res.status(400).json({ error: 'Debes especificar el modelo LLM por defecto.' });
+      return;
+    }
+    try {
+      const lab = await applyDefaultModelToOrgChart({ defaultModel, parallelMode });
+      res.json({
+        lab,
+        labs: listLabSummaries(),
+        hybridMemory: readHybridGraph(),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/lab/tasks', async (req, res) => {
+    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+    if (!prompt) {
+      res.status(400).json({ error: 'Escribe la tarea o descripción del nuevo video.' });
+      return;
+    }
+    const executionMode =
+      req.body?.executionMode === 'secuencial' ? 'secuencial' : 'paralelo';
+    const useDefaultModel = Boolean(req.body?.useDefaultModel);
+    const overrideDefaultModel =
+      typeof req.body?.overrideDefaultModel === 'string' && req.body.overrideDefaultModel.trim()
+        ? (req.body.overrideDefaultModel.trim() as ModelId)
+        : undefined;
+    const appendToScenes = req.body?.appendToScenes !== false;
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+
+    const sendSse = (event: string, payload: unknown) => {
+      if (!res.writableEnded) {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 15000);
+
+    try {
+      const out = await executeLabTaskWithParallelTeam({
+        prompt,
+        executionMode,
+        useDefaultModel,
+        overrideDefaultModel,
+        appendToScenes,
+        onEvent: (evt) => sendSse(evt.type, evt.data),
+      });
+      sendSse('done', {
+        lab: out.lab,
+        labs: listLabSummaries(),
+        task: out.task,
+        hybridMemory: out.hybridMemory,
+        dreamStatus: getDreamEngineStatus(),
+        files: listWorkspaceFiles(),
+      });
+    } catch (err) {
+      sendSse('error', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      clearInterval(heartbeat);
+      res.end();
+    }
+  });
+
+  app.post('/api/lab/coordinate', async (_req, res) => {
+    try {
+      const result = await runLabCoordinationAudit();
+      res.json({
+        ...result,
+        hybridMemory: readHybridGraph(),
+        dreamStatus: getDreamEngineStatus(),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.patch('/api/lab/roles/:roleId', async (req, res) => {
+    try {
+      const lab = await updateLabRoleModel(req.params.roleId, {
+        assignedModel:
+          typeof req.body?.assignedModel === 'string'
+            ? (req.body.assignedModel as ModelId)
+            : undefined,
+        systemPrompt:
+          typeof req.body?.systemPrompt === 'string' ? req.body.systemPrompt : undefined,
+      });
+      res.json({ lab, labs: listLabSummaries() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.patch('/api/lab/scenes/:sceneId', async (req, res) => {
+    try {
+      const lab = await updateLabScene(req.params.sceneId, {
+        humanStatus:
+          req.body?.humanStatus === 'completada' || req.body?.humanStatus === 'pendiente'
+            ? req.body.humanStatus
+            : undefined,
+        humanNotes: typeof req.body?.humanNotes === 'string' ? req.body.humanNotes : undefined,
+        narrationScript:
+          typeof req.body?.narrationScript === 'string' ? req.body.narrationScript : undefined,
+        cameraAnd3dSpec:
+          typeof req.body?.cameraAnd3dSpec === 'string' ? req.body.cameraAnd3dSpec : undefined,
+        assignedRoleId:
+          typeof req.body?.assignedRoleId === 'string' ? req.body.assignedRoleId : undefined,
+      });
+      res.json({
+        lab,
+        hybridMemory: readHybridGraph(),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/lab/scenes/:sceneId/execute', async (req, res) => {
+    const roleIdOverride =
+      typeof req.body?.roleId === 'string' ? req.body.roleId : undefined;
+    const modelOverride =
+      typeof req.body?.model === 'string' ? (req.body.model as ModelId) : undefined;
+    const extraInstruction =
+      typeof req.body?.extraInstruction === 'string' ? req.body.extraInstruction : undefined;
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+
+    const sendSse = (event: string, payload: unknown) => {
+      if (!res.writableEnded) {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 15000);
+
+    try {
+      const out = await executeLabSceneWithAgent({
+        sceneId: req.params.sceneId,
+        roleIdOverride,
+        modelOverride,
+        extraInstruction,
+        onEvent: (evt) => sendSse(evt.type, evt.data),
+      });
+      sendSse('done', {
+        lab: out.lab,
+        text: out.text,
+        traces: out.traces,
+        hybridMemory: out.hybridMemory,
+        dreamStatus: getDreamEngineStatus(),
+        files: listWorkspaceFiles(),
+      });
+    } catch (err) {
+      sendSse('error', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      clearInterval(heartbeat);
+      res.end();
+    }
+  });
+
+  app.post('/api/lab/channels/message', async (req, res) => {
+    const channelId = typeof req.body?.channelId === 'string' ? req.body.channelId : '';
+    const fromRoleId =
+      typeof req.body?.fromRoleId === 'string' ? req.body.fromRoleId : 'humano';
+    const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+    if (!channelId || !content) {
+      res.status(400).json({ error: 'Se requiere canal y contenido del mensaje.' });
+      return;
+    }
+    try {
+      const lab = await postLabChannelMessage({
+        channelId,
+        fromRoleId,
+        toRoleId: typeof req.body?.toRoleId === 'string' ? req.body.toRoleId : undefined,
+        kind: (req.body?.kind as ChannelMessage['kind']) || 'propuesta',
+        content,
+        validationStatus:
+          (req.body?.validationStatus as ChannelMessage['validationStatus']) || 'aprobado',
+      });
+      res.status(201).json({ lab });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/lab/tacit', async (req, res) => {
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const learning = typeof req.body?.learning === 'string' ? req.body.learning.trim() : '';
+    const mitigationOrReuse =
+      typeof req.body?.mitigationOrReuse === 'string' ? req.body.mitigationOrReuse.trim() : '';
+    if (!title || !learning) {
+      res.status(400).json({ error: 'Título y aprendizaje son obligatorios.' });
+      return;
+    }
+    try {
+      const { lab, entry } = await recordLabTacitLearning({
+        kind: (req.body?.kind as TacitKnowledgeEntry['kind']) || 'tacito',
+        roleId: typeof req.body?.roleId === 'string' ? req.body.roleId : 'humano',
+        sceneId: typeof req.body?.sceneId === 'string' ? req.body.sceneId : undefined,
+        title,
+        learning,
+        mitigationOrReuse: mitigationOrReuse || learning,
+      });
+      res.status(201).json({
+        lab,
+        entry,
+        hybridMemory: readHybridGraph(),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   // --- Bash & Workspace Files ---

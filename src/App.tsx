@@ -1,20 +1,26 @@
 import { useCallback, useEffect, useState } from 'react';
 import { BashTerminalView } from './components/BashTerminalView';
 import { ChatWorkspace } from './components/ChatWorkspace';
+import { LabView } from './components/LabView';
 import { McpServersView } from './components/McpServersView';
 import { MemoryView } from './components/MemoryView';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import type {
   BashExecutionResult,
+  ChannelMessage,
   ChatSession,
   DreamAction,
   DreamEngineStatus,
   HybridMemorySnapshot,
+  LabEnterprise,
+  LabSummaryItem,
+  LabTaskRun,
   McpServerStatus,
   McpTransportType,
   MemoryEntry,
   ModelId,
+  TacitKnowledgeEntry,
   TemporalEdgeRelation,
   TemporalNodeKind,
   TemporalNodeState,
@@ -34,21 +40,36 @@ export default function App() {
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileItem[]>([]);
   const [workspaceDir, setWorkspaceDir] = useState<string>('');
   const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([]);
+  const [lab, setLab] = useState<LabEnterprise | null>(null);
+  const [labs, setLabs] = useState<LabSummaryItem[]>([]);
   const [loadingInitial, setLoadingInitial] = useState(true);
 
   const [isRunningPrompt, setIsRunningPrompt] = useState(false);
   const [liveStatus, setLiveStatus] = useState('');
   const [liveTraces, setLiveTraces] = useState<ToolExecutionTrace[]>([]);
 
+  const [isExecutingScene, setIsExecutingScene] = useState(false);
+  const [liveSceneStatus, setLiveSceneStatus] = useState('');
+  const [liveSceneTraces, setLiveSceneTraces] = useState<ToolExecutionTrace[]>([]);
+  const [lastSceneResponse, setLastSceneResponse] = useState('');
+
+  const [isRunningLabTask, setIsRunningLabTask] = useState(false);
+  const [liveTask, setLiveTask] = useState<LabTaskRun | null>(null);
+  const [liveTaskStatus, setLiveTaskStatus] = useState('');
+  const [liveTaskTracesByRole, setLiveTaskTracesByRole] = useState<
+    Record<string, ToolExecutionTrace[]>
+  >({});
+
   const loadWorkspaceData = useCallback(async () => {
     try {
-      const [sessRes, memRes, hybridRes, bashRes, filesRes, mcpRes] = await Promise.all([
+      const [sessRes, memRes, hybridRes, bashRes, filesRes, mcpRes, labRes] = await Promise.all([
         fetch('/api/sessions'),
         fetch('/api/memories'),
         fetch('/api/memory/hybrid'),
         fetch('/api/bash/history'),
         fetch('/api/workspace/files'),
         fetch('/api/mcp/servers'),
+        fetch('/api/lab'),
       ]);
 
       if (sessRes.ok) {
@@ -81,6 +102,11 @@ export default function App() {
       if (mcpRes.ok) {
         const d = await mcpRes.json();
         setMcpServers(d.servers || []);
+      }
+      if (labRes.ok) {
+        const d = await labRes.json();
+        setLab(d.lab || null);
+        setLabs(d.labs || []);
       }
     } finally {
       setLoadingInitial(false);
@@ -471,6 +497,291 @@ export default function App() {
     return data as { isError: boolean; text: string };
   };
 
+  // --- Laboratorio handlers ---
+  const handleSelectLab = async (labId: string) => {
+    const res = await fetch('/api/lab/select', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ labId }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo cambiar de laboratorio');
+    if (data.lab) setLab(data.lab);
+    if (data.labs) setLabs(data.labs);
+    setLiveTask(null);
+    setLiveTaskTracesByRole({});
+  };
+
+  const handleGenerateLab = async (problemStatement: string, evaluatorModel: ModelId) => {
+    const res = await fetch('/api/lab/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ problemStatement, evaluatorModel }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo generar el laboratorio');
+    if (data.lab) setLab(data.lab);
+    if (data.labs) setLabs(data.labs);
+    if (data.hybridMemory) setHybridMemory(data.hybridMemory);
+    if (data.dreamStatus) setDreamStatus(data.dreamStatus);
+    setLiveTask(null);
+    setLiveTaskTracesByRole({});
+  };
+
+  const handleCoordinateAudit = async (): Promise<string> => {
+    const res = await fetch('/api/lab/coordinate', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Error auditando canales');
+    if (data.lab) setLab(data.lab);
+    if (data.hybridMemory) setHybridMemory(data.hybridMemory);
+    if (data.dreamStatus) setDreamStatus(data.dreamStatus);
+    return data.auditSummary || 'Auditoría completada.';
+  };
+
+  const handleUpdateLabRoleModel = async (roleId: string, assignedModel: ModelId) => {
+    const res = await fetch(`/api/lab/roles/${encodeURIComponent(roleId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ assignedModel }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo actualizar el rol');
+    if (data.lab) setLab(data.lab);
+    if (data.labs) setLabs(data.labs);
+  };
+
+  const handleApplyDefaultModel = async (
+    defaultModel: ModelId,
+    parallelMode: 'paralelo' | 'secuencial'
+  ) => {
+    const res = await fetch('/api/lab/default-model', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ defaultModel, parallelMode }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'No se pudo aplicar el modelo por defecto');
+    if (data.lab) setLab(data.lab);
+    if (data.labs) setLabs(data.labs);
+    if (data.hybridMemory) setHybridMemory(data.hybridMemory);
+  };
+
+  const handleRunLabTask = async (payload: {
+    prompt: string;
+    executionMode: 'paralelo' | 'secuencial';
+    useDefaultModel: boolean;
+    overrideDefaultModel?: ModelId;
+    appendToScenes: boolean;
+  }) => {
+    if (isRunningLabTask) return;
+    setIsRunningLabTask(true);
+    setLiveTaskStatus('Planificando oleadas paralelas para el organigrama...');
+    setLiveTaskTracesByRole({});
+
+    try {
+      const res = await fetch('/api/lab/tasks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok || !res.body) {
+        const errData = await res.json().catch(() => ({ error: 'Error de red' }));
+        throw new Error(errData.error || `HTTP ${res.status}`);
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() || '';
+        for (const frame of frames) {
+          const lines = frame.split('\n');
+          let eventName = 'message';
+          let dataStr = '';
+          for (const line of lines) {
+            if (line.startsWith('event:')) eventName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+          }
+          if (!dataStr) continue;
+          const evData = JSON.parse(dataStr);
+          if (eventName === 'task_init' && evData.task) {
+            setLiveTask(evData.task);
+          } else if (eventName === 'status') {
+            setLiveTaskStatus(evData.message || '');
+          } else if (eventName === 'lane_update' && evData.lane) {
+            setLiveTask((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    lanes: prev.lanes.map((l) =>
+                      l.roleId === evData.lane.roleId ? evData.lane : l
+                    ),
+                  }
+                : prev
+            );
+          } else if (eventName === 'lane_trace' && evData.roleId && evData.trace) {
+            setLiveTaskTracesByRole((prev) => {
+              const existing = prev[evData.roleId] || [];
+              const existsIdx = existing.findIndex((t) => t.id === evData.trace.id);
+              const nextRoleTraces =
+                existsIdx >= 0
+                  ? existing.map((t, idx) => (idx === existsIdx ? evData.trace : t))
+                  : [...existing, evData.trace];
+              return { ...prev, [evData.roleId]: nextRoleTraces };
+            });
+          } else if (eventName === 'done') {
+            if (evData.lab) setLab(evData.lab);
+            if (evData.labs) setLabs(evData.labs);
+            if (evData.task) setLiveTask(evData.task);
+            if (evData.hybridMemory) setHybridMemory(evData.hybridMemory);
+            if (evData.dreamStatus) setDreamStatus(evData.dreamStatus);
+            if (evData.files) setWorkspaceFiles(evData.files);
+          } else if (eventName === 'error') {
+            throw new Error(evData.error || 'Error ejecutando tarea en paralelo');
+          }
+        }
+      }
+    } finally {
+      setIsRunningLabTask(false);
+      setLiveTaskStatus('');
+    }
+  };
+
+  const handleUpdateLabScene = async (
+    sceneId: string,
+    patch: {
+      humanStatus?: 'pendiente' | 'completada';
+      humanNotes?: string;
+      narrationScript?: string;
+      cameraAnd3dSpec?: string;
+      assignedRoleId?: string;
+    }
+  ) => {
+    const res = await fetch(`/api/lab/scenes/${encodeURIComponent(sceneId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Error guardando escena');
+    if (data.lab) setLab(data.lab);
+    if (data.hybridMemory) setHybridMemory(data.hybridMemory);
+  };
+
+  const handleExecuteLabScene = async (payload: {
+    sceneId: string;
+    roleId?: string;
+    model?: ModelId;
+    extraInstruction?: string;
+  }) => {
+    if (isExecutingScene) return;
+    setIsExecutingScene(true);
+    setLiveSceneStatus('Iniciando especialista de escena...');
+    setLiveSceneTraces([]);
+    setLastSceneResponse('');
+    try {
+      const res = await fetch(
+        `/api/lab/scenes/${encodeURIComponent(payload.sceneId)}/execute`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            roleId: payload.roleId,
+            model: payload.model,
+            extraInstruction: payload.extraInstruction,
+          }),
+        }
+      );
+      if (!res.ok || !res.body) {
+        const errData = await res.json().catch(() => ({ error: 'Error de red' }));
+        throw new Error(errData.error || `HTTP ${res.status}`);
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() || '';
+        for (const frame of frames) {
+          const lines = frame.split('\n');
+          let eventName = 'message';
+          let dataStr = '';
+          for (const line of lines) {
+            if (line.startsWith('event:')) eventName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+          }
+          if (!dataStr) continue;
+          const evData = JSON.parse(dataStr);
+          if (eventName === 'status') {
+            setLiveSceneStatus(evData.message || '');
+          } else if (eventName === 'tool_start') {
+            setLiveSceneTraces((prev) => [...prev, evData.trace]);
+          } else if (eventName === 'tool_result') {
+            setLiveSceneTraces((prev) =>
+              prev.map((t) => (t.id === evData.trace.id ? evData.trace : t))
+            );
+          } else if (eventName === 'done') {
+            if (evData.lab) setLab(evData.lab);
+            if (evData.hybridMemory) setHybridMemory(evData.hybridMemory);
+            if (evData.dreamStatus) setDreamStatus(evData.dreamStatus);
+            if (evData.files) setWorkspaceFiles(evData.files);
+            if (typeof evData.text === 'string') setLastSceneResponse(evData.text);
+          } else if (eventName === 'error') {
+            setLastSceneResponse(`Error: ${evData.error || 'Fallo al ejecutar escena'}`);
+          }
+        }
+      }
+    } catch (err) {
+      setLastSceneResponse(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsExecutingScene(false);
+      setLiveSceneStatus('');
+    }
+  };
+
+  const handlePostLabChannelMessage = async (payload: {
+    channelId: string;
+    fromRoleId: string;
+    kind: ChannelMessage['kind'];
+    content: string;
+  }) => {
+    const res = await fetch('/api/lab/channels/message', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Error enviando mensaje al canal');
+    if (data.lab) setLab(data.lab);
+  };
+
+  const handleRecordLabTacitLearning = async (payload: {
+    kind: TacitKnowledgeEntry['kind'];
+    roleId: string;
+    sceneId?: string;
+    title: string;
+    learning: string;
+    mitigationOrReuse: string;
+  }) => {
+    const res = await fetch('/api/lab/tacit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Error grabando aprendizaje tácito');
+    if (data.lab) setLab(data.lab);
+    if (data.hybridMemory) setHybridMemory(data.hybridMemory);
+  };
+
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 text-slate-900">
       <TopBar
@@ -488,6 +799,11 @@ export default function App() {
             onDeleteSession={handleDeleteSession}
             memoryCount={memories.length}
             workspaceFileCount={workspaceFiles.length}
+            labScenesProgress={
+              lab
+                ? `${lab.scenes.filter((s) => s.status === 'validada').length}/${lab.scenes.length}`
+                : '0/0'
+            }
             mcpServers={mcpServers}
             enabledTools={
               activeSession?.enabledTools || { bash: true, memory: true, mcp: true }
@@ -513,6 +829,29 @@ export default function App() {
               onUpdateSystemInstruction={(systemInstruction: string) =>
                 updateActiveSessionConfig({ systemInstruction })
               }
+            />
+          ) : activeTab === 'lab' ? (
+            <LabView
+              lab={lab}
+              labs={labs}
+              isExecutingScene={isExecutingScene}
+              liveSceneStatus={liveSceneStatus}
+              liveSceneTraces={liveSceneTraces}
+              lastSceneResponse={lastSceneResponse}
+              isRunningLabTask={isRunningLabTask}
+              liveTask={liveTask}
+              liveTaskStatus={liveTaskStatus}
+              liveTaskTracesByRole={liveTaskTracesByRole}
+              onSelectLab={handleSelectLab}
+              onGenerateLab={handleGenerateLab}
+              onCoordinateAudit={handleCoordinateAudit}
+              onUpdateRoleModel={handleUpdateLabRoleModel}
+              onApplyDefaultModel={handleApplyDefaultModel}
+              onRunLabTask={handleRunLabTask}
+              onExecuteScene={handleExecuteLabScene}
+              onUpdateScene={handleUpdateLabScene}
+              onPostChannelMessage={handlePostLabChannelMessage}
+              onRecordTacitLearning={handleRecordLabTacitLearning}
             />
           ) : activeTab === 'bash' ? (
             <BashTerminalView

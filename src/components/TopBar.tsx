@@ -9,6 +9,7 @@ interface TopBarProps {
 
 const NAV_TABS: Array<{ id: ViewTab; label: string }> = [
   { id: 'chat', label: 'Conversación' },
+  { id: 'lab', label: 'Laboratorio' },
   { id: 'bash', label: 'Terminal Bash' },
   { id: 'memory', label: 'Memoria' },
   { id: 'mcp', label: 'Servidores MCP' },

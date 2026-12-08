@@ -1,8 +1,14 @@
-export type ViewTab = 'chat' | 'bash' | 'memory' | 'mcp';
+export type ViewTab = 'chat' | 'lab' | 'bash' | 'memory' | 'mcp';
 
 export type LocalModelId = 'local-qwen3.5-2b-heretic' | 'local-qwen2.5-1.5b';
 
-export type ModelId = LocalModelId | 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+export type ApiModelPresetId =
+  | 'gemini-4-hydrogen'
+  | 'gemini-3.1-flash-lite'
+  | 'gemini-2.5-flash'
+  | 'gemini-2.5-pro';
+
+export type ModelId = LocalModelId | ApiModelPresetId | (string & {});
 
 export interface MemoryEntry {
   id: string;
@@ -200,4 +206,307 @@ export interface DreamEngineStatus {
   lastDreamAt: string | null;
   isDreaming: boolean;
 }
+
+export type ComplexityTier = 'baja' | 'media' | 'alta' | 'frontera';
+
+export type MethodologyTopology =
+  | 'celula_lineal'
+  | 'pod_estrellado'
+  | 'pipeline_dag'
+  | 'multi_celula_consenso';
+
+export interface ComplexityDimension {
+  label: string;
+  score: number;
+  detail: string;
+}
+
+export interface MethodologyChoice {
+  name: string;
+  code: MethodologyTopology;
+  rationale: string;
+  cadence: string;
+  reviewGates: string[];
+}
+
+export interface ComplexityEvaluation {
+  score: number;
+  tier: ComplexityTier;
+  evaluatedBy: string;
+  evaluatedAt: string;
+  dimensions: ComplexityDimension[];
+  bottlenecksDetected: string[];
+  methodology: MethodologyChoice;
+}
+
+export interface TargetAudienceSegment {
+  segment: string;
+  profile: string;
+  painPoint: string;
+  channel: string;
+}
+
+export interface BrandIdentity {
+  name: string;
+  tagline: string;
+  positioning: string;
+  mission: string;
+  vision: string;
+  values: string[];
+  targetAudience: TargetAudienceSegment[];
+}
+
+export interface MarketInsight {
+  id: string;
+  title: string;
+  sourceTitle: string;
+  sourceUrl: string;
+  summary: string;
+  metricLabel: string;
+  metricValue: string;
+}
+
+export interface AudienceCommentInsight {
+  id: string;
+  authorOrContext: string;
+  platform: string;
+  sentiment: 'positivo' | 'neutral' | 'frustracion' | 'demanda';
+  painPoint: string;
+  quoteSummary: string;
+  sourceUrl?: string;
+}
+
+export interface LabChartBar {
+  label: string;
+  value: number;
+  note?: string;
+}
+
+export interface LabChartSeries {
+  id: string;
+  title: string;
+  subtitle: string;
+  unit: string;
+  bars: LabChartBar[];
+}
+
+export interface OrgAgentRole {
+  id: string;
+  name: string;
+  title: string;
+  department: string;
+  reportsToRoleId: string | null;
+  tier: number;
+  specialty: string;
+  assignedModel: ModelId;
+  systemPrompt: string;
+  allowedTools: Array<'bash' | 'memory' | 'mcp' | 'tts'>;
+  connectors?: string[];
+  currentThought?: string;
+  lastCommand?: string;
+  latestArtifacts?: string[];
+  validationCriteria: string[];
+  status: 'listo' | 'trabajando' | 'validando' | 'completado';
+  deliverablesCount: number;
+}
+
+export interface CommChannel {
+  id: string;
+  name: string;
+  purpose: string;
+  protocol:
+    | 'handoff_validado'
+    | 'bus_eventos'
+    | 'revision_cruzada'
+    | 'asignacion_humana';
+  participantRoleIds: string[];
+  bottleneckMitigation: string;
+  maxHopLatencyLabel: string;
+}
+
+export interface BottleneckGuard {
+  bottleneck: string;
+  mitigation: string;
+  impactMetric: string;
+}
+
+export interface EngineeringArchitecture {
+  architectureStyle: string;
+  infrastructureStack: string[];
+  dataFlowSteps: string[];
+  bottleneckGuards: BottleneckGuard[];
+  optimizationSummary: string;
+}
+
+export type LabActivityKind =
+  | 'chat'
+  | 'thought'
+  | 'command'
+  | 'connector'
+  | 'artifact'
+  | 'complexity';
+
+export interface LabActivityEntry {
+  id: string;
+  kind: LabActivityKind;
+  roleId: string;
+  roleName: string;
+  roleTitle: string;
+  toRoleId?: string;
+  toRoleName?: string;
+  channelId?: string;
+  connectorName?: string;
+  command?: string;
+  commandOutput?: string;
+  thought?: string;
+  message: string;
+  artifactPaths?: string[];
+  modelUsed?: string;
+  createdAt: string;
+}
+
+export interface ChannelMessage {
+  id: string;
+  channelId: string;
+  fromRoleId: string;
+  fromName: string;
+  toRoleId?: string;
+  kind:
+    | 'propuesta'
+    | 'artefacto'
+    | 'validacion'
+    | 'revision_humana'
+    | 'alerta_cuello';
+  content: string;
+  artifactPaths?: string[];
+  validationStatus: 'pendiente' | 'aprobado' | 'requiere_ajuste';
+  createdAt: string;
+}
+
+export interface TacitKnowledgeEntry {
+  id: string;
+  kind: 'acierto' | 'error' | 'tacito';
+  roleId: string;
+  roleName: string;
+  sceneId?: string;
+  title: string;
+  learning: string;
+  mitigationOrReuse: string;
+  syncedGraphKey: string;
+  createdAt: string;
+}
+
+export interface HumanAssignment {
+  id: string;
+  title: string;
+  instructions: string;
+  assigneeLabel: string;
+  status: 'pendiente' | 'completada';
+  notes: string;
+  completedAt?: string;
+}
+
+export interface ValidationCheckItem {
+  label: string;
+  passed: boolean;
+}
+
+export type LabSceneStatus =
+  | 'pendiente'
+  | 'en_progreso'
+  | 'revision_humana'
+  | 'validada'
+  | 'con_observaciones';
+
+export interface LabScene {
+  id: string;
+  index: number;
+  title: string;
+  durationSec: number;
+  visualObjective: string;
+  cameraAnd3dSpec: string;
+  narrationScript: string;
+  assignedRoleId: string;
+  status: LabSceneStatus;
+  humanAssignment: HumanAssignment;
+  validationChecklist: ValidationCheckItem[];
+  artifactPaths: string[];
+  lastRunModel?: string;
+  lastValidationNote?: string;
+  updatedAt: string;
+}
+
+export type LabTaskLaneStatus = 'pendiente' | 'ejecutando' | 'completada' | 'error';
+
+export interface LabTaskLane {
+  roleId: string;
+  roleName: string;
+  roleTitle: string;
+  assignedModel: ModelId;
+  waveIndex: number;
+  subtaskTitle: string;
+  objective: string;
+  expectedArtifact: string;
+  status: LabTaskLaneStatus;
+  liveNote?: string;
+  outputSummary?: string;
+  artifactPaths: string[];
+  traceCount: number;
+  durationMs?: number;
+  error?: string;
+}
+
+export interface LabTaskRun {
+  id: string;
+  title: string;
+  prompt: string;
+  outputDir: string;
+  executionMode: 'paralelo' | 'secuencial';
+  modelStrategy: 'default_compartido' | 'por_puesto';
+  sharedModelUsed?: ModelId;
+  status: 'ejecutando' | 'completado' | 'con_observaciones';
+  parallelBatchSummary: string;
+  lanes: LabTaskLane[];
+  generatedSceneIds: string[];
+  masterArtifactPaths: string[];
+  createdAt: string;
+  completedAt?: string;
+}
+
+export interface LabSummaryItem {
+  id: string;
+  name: string;
+  tier: ComplexityTier;
+  score: number;
+  scenesCount: number;
+  tasksCount: number;
+  defaultModel: ModelId;
+  updatedAt: string;
+}
+
+export interface LabEnterprise {
+  id: string;
+  version: number;
+  architectureReady?: boolean;
+  defaultModel?: ModelId;
+  parallelMode?: 'paralelo' | 'secuencial';
+  problemStatement: string;
+  brand: BrandIdentity;
+  complexity: ComplexityEvaluation;
+  marketStudies: MarketInsight[];
+  audienceComments: AudienceCommentInsight[];
+  charts: LabChartSeries[];
+  engineering: EngineeringArchitecture;
+  orgChart: OrgAgentRole[];
+  channels: CommChannel[];
+  channelMessages: ChannelMessage[];
+  activityStream?: LabActivityEntry[];
+  tacitKnowledge: TacitKnowledgeEntry[];
+  scenes: LabScene[];
+  tasks?: LabTaskRun[];
+  memoryGraphKeys: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 

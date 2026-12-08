@@ -1,4 +1,4 @@
-import { Database, FolderOpen, MessageSquare, Plug, Terminal, Trash2 } from 'lucide-react';
+import { Clapperboard, Database, FolderOpen, MessageSquare, Plug, Terminal, Trash2 } from 'lucide-react';
 import type { ChatSession, McpServerStatus, ViewTab } from '../types';
 
 interface SidebarProps {
@@ -8,6 +8,7 @@ interface SidebarProps {
   onDeleteSession: (id: string) => void;
   memoryCount: number;
   workspaceFileCount: number;
+  labScenesProgress?: string;
   mcpServers: McpServerStatus[];
   enabledTools: { bash: boolean; memory: boolean; mcp: boolean };
   onToggleTool: (tool: 'bash' | 'memory' | 'mcp') => void;
@@ -21,6 +22,7 @@ export function Sidebar({
   onDeleteSession,
   memoryCount,
   workspaceFileCount,
+  labScenesProgress,
   mcpServers,
   enabledTools,
   onToggleTool,
@@ -81,6 +83,18 @@ export function Sidebar({
         <h2 className="text-xs font-semibold text-slate-500 tracking-wide mb-2">
           Estado del entorno
         </h2>
+        <button
+          type="button"
+          onClick={() => onNavigateTab('lab')}
+          className="w-full flex items-center justify-between text-xs text-slate-700 hover:text-blue-700 py-1 cursor-pointer"
+        >
+          <span className="flex items-center gap-2">
+            <Clapperboard className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+            <span>Laboratorio 3D</span>
+          </span>
+          <span className="font-mono tabular-nums font-medium">{labScenesProgress || '0/0'}</span>
+        </button>
+
         <button
           type="button"
           onClick={() => onNavigateTab('memory')}
